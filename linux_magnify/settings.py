@@ -209,6 +209,10 @@ class SettingsWindow(Gtk.ApplicationWindow):
                 _row("Show app names", "Label above the hovered icon", self._switch("show_labels")),
                 _row("Show open apps", "Also show running apps that aren't pinned (like the original panel)",
                      self._switch("show_running")),
+                _row("Window previews", "Hover an open app to see its windows; click one to switch, × to close it. "
+                     "Scroll over an icon to cycle its windows.", self._switch("show_previews")),
+                _row("Click to minimize", "Clicking the app that's already in front minimizes it",
+                     self._switch("click_minimize")),
             ),
             _heading("Original panel"),
             _list(

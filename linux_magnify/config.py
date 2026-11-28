@@ -45,6 +45,8 @@ class Config:
     autohide_delay_ms: int = 400
     show_labels: bool = True
     show_running: bool = True
+    show_previews: bool = True   # window previews when hovering an open app (and clicking one with several windows)
+    click_minimize: bool = True  # clicking the app that's already in front minimizes it
     animation_ms: int = 90
     monitor: int = 0
     layer: str = "top"
@@ -117,7 +119,7 @@ def _parse_pinned(raw) -> list[PinnedApp]:
 
 
 DOCK_KEYS = ("position", "icon_size", "magnification", "spread", "spacing", "padding", "margin",
-             "hide_mode", "autohide_delay_ms", "show_labels", "show_running", "animation_ms",
+             "hide_mode", "autohide_delay_ms", "show_labels", "show_running", "show_previews", "click_minimize", "animation_ms",
              "monitor", "layer", "backend", "hide_panels")
 STYLE_KEYS = ("background", "border", "corner_radius", "indicator", "label_background",
               "label_foreground", "icon_theme")

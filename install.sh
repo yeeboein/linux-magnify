@@ -75,6 +75,24 @@ chmod +x "$stage/launcher"
 sed "s|^Exec=.*|Exec=$bin/linux-magnify|" data/magdoc.desktop > "$stage/app.desktop"
 sed "s|^Exec=.*|Exec=$bin/linux-magnify --settings|" data/magdoc-settings.desktop > "$stage/settings.desktop"
 cp "$stage/app.desktop" "$stage/autostart.desktop"
+
+# Window-preview thumbnails on KDE Plasma: KWin only hands window screenshots to programs
+# it trusts, so build a tiny helper and register just that file (not Python) with KWin.
+shot=0
+if command -v cc >/dev/null && command -v pkg-config >/dev/null && pkg-config --exists gio-unix-2.0 2>/dev/null; then
+  if cc -O2 -o "$stage/linux-magnify-shot" helpers/linux-magnify-shot.c $(pkg-config --cflags --libs gio-unix-2.0) 2>"$stage/cc.log"; then
+    shot=1
+    cat > "$stage/shot.desktop" <<DESK
+[Desktop Entry]
+Type=Application
+Name=linux-magnify window previews
+Comment=Takes window thumbnails for the linux-magnify magdoc dock
+Exec=$bin/linux-magnify-shot
+NoDisplay=true
+X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2
+DESK
+  fi
+fi
 printf '{"commit": "%s", "installed": "%s"}\n' "$commit" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$stage/INSTALLED.json"
 cp data/config.example.toml "$stage/config.toml"
 
@@ -90,6 +108,10 @@ mv -f "$stage/launcher" "$bin/linux-magnify"
 ln -sfn linux-magnify "$bin/magdoc"   # short alias
 mv -f "$stage/app.desktop" "$apps/magdoc.desktop"
 mv -f "$stage/settings.desktop" "$apps/magdoc-settings.desktop"
+if (( shot )); then
+  mv -f "$stage/linux-magnify-shot" "$bin/linux-magnify-shot"
+  mv -f "$stage/shot.desktop" "$apps/linux-magnify-shot.desktop"
+fi
 rm -f "$apps/linux-magnify.desktop" "$apps/linux-magnify-settings.desktop"   # old names
 wrote_config=0
 if [[ ! -f "$conf/config.toml" ]]; then
@@ -101,6 +123,14 @@ if (( want_autostart )); then
   mv -f "$stage/autostart.desktop" "$autostart/magdoc.desktop"
 fi
 trap - INT TERM HUP
+
+if (( shot )); then
+  # Let KDE pick up the new .desktop file now (KWin reads permissions from it).
+  for k in kbuildsycoca6 kbuildsycoca5; do command -v "$k" >/dev/null && { "$k" >/dev/null 2>&1 || true; break; }; done
+elif [[ "${XDG_CURRENT_DESKTOP:-}" == *KDE* ]]; then
+  echo "Note: window previews on Plasma show icons instead of thumbnails. For thumbnails, install a"
+  echo "      C compiler and re-run ./install.sh (Arch: sudo pacman -S --needed base-devel)."
+fi
 
 (( wrote_config )) && echo "Wrote ~/.config/linux-magnify/config.toml."
 if (( want_autostart )); then

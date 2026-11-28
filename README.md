@@ -31,7 +31,8 @@ single DE's panel:
 - **Update notifications:** linux-magnify tells you when a new version is out, and installs it with one click
 - Position on the bottom, top, left or right edge, any monitor
 - App-name label above the hovered icon, and a bounce when an app launches
-- Clicking a running app focuses it, and clicking again cycles its windows. Middle-click opens a new instance.
+- **Works like a normal dock:** click an app to bring it to the front, click it again to minimize it, middle-click for a new window. One dot per open window (up to three).
+- **Window previews:** hover an open app to see a thumbnail of each of its windows. Click one to switch to it, × (or middle-click) to close it. Clicking an app with several windows shows them all; scrolling over an icon cycles through them.
 - Input passes through the transparent part of the dock, so only the shelf and icons take clicks
 
 ## Install
@@ -56,6 +57,12 @@ single DE's panel:
    ```
 
    `gtk4-layer-shell` is needed on Wayland and `python-xlib` on X11.
+
+   For **window-preview thumbnails on KDE Plasma**, also install a C compiler
+   (Arch: `sudo pacman -S --needed base-devel`). The installer builds a tiny helper,
+   `linux-magnify-shot`, and registers it with KWin, which only gives window screenshots to
+   programs it trusts. Without it, previews show the app icon and window title. On Hyprland
+   and Sway, thumbnails use `grim` (`sudo pacman -S grim`).
 
    **Quickshell** (recommended) gives you the linux-magnify start menu and the Quickshell settings app.
    On Arch it's `sudo pacman -S quickshell` (or the `quickshell-git` AUR package). Without it,

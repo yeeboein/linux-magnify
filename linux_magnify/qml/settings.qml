@@ -346,6 +346,17 @@ ShellRoot {
                                 title: "Show open apps"; subtitle: "Also show running apps that aren't pinned"
                                 Switch { checked: root.cfg.show_running === true; onToggled: root.set("show_running", checked) }
                             }
+                            SettingRow {
+                                title: "Window previews"
+                                subtitle: "Hover an open app to see its windows. Click a preview to switch to it, "
+                                          + "× (or middle-click) to close it. Scroll over an icon to cycle windows."
+                                Switch { checked: root.cfg.show_previews !== false; onToggled: root.set("show_previews", checked) }
+                            }
+                            SettingRow {
+                                title: "Click to minimize"
+                                subtitle: "Clicking the app that's already in front minimizes it"
+                                Switch { checked: root.cfg.click_minimize !== false; onToggled: root.set("click_minimize", checked) }
+                            }
                         }
 
                         Heading { text: "Original panels" }

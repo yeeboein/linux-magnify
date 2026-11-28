@@ -118,3 +118,103 @@ class X11Dock:
         w.change_property(self._atom("_NET_WM_STRUT_PARTIAL"), Xatom.CARDINAL, 32, [int(v) for v in strut])
         w.change_property(self._atom("_NET_WM_STRUT"), Xatom.CARDINAL, 32, [int(v) for v in strut[:4]])
         self.dpy.flush()
+
+
+class X11Popup:
+    """A borderless, always-on-top pop-up (the window previews) placed at exact coordinates."""
+
+    def __init__(self, window):
+        self.window = window
+        self.pending = None
+        self.hidden = False
+        try:
+            from Xlib import display
+        except ImportError:
+            self.dpy = None
+            return
+        self.dpy = display.Display()
+        window.connect("realize", self._on_realize)
+        window.connect("map", lambda *_: GLib.idle_add(self._apply))
+
+    def _xwin(self):
+        surface = self.window.get_surface()
+        if surface is None or not isinstance(surface, GdkX11.X11Surface):
+            return None
+        return self.dpy.create_resource_object("window", surface.get_xid())
+
+    def _on_realize(self, *_):
+        from Xlib import Xatom
+
+        w = self._xwin()
+        if w is None:
+            return
+        atom = self.dpy.intern_atom
+        # Window managers don't give focus to notification/tooltip windows.
+        w.change_property(atom("_NET_WM_WINDOW_TYPE"), Xatom.ATOM, 32,
+                          [atom("_NET_WM_WINDOW_TYPE_NOTIFICATION"), atom("_NET_WM_WINDOW_TYPE_TOOLTIP")])
+        w.change_property(atom("_NET_WM_STATE"), Xatom.ATOM, 32, [
+            atom("_NET_WM_STATE_ABOVE"), atom("_NET_WM_STATE_STICKY"),
+            atom("_NET_WM_STATE_SKIP_TASKBAR"), atom("_NET_WM_STATE_SKIP_PAGER"),
+        ])
+        # No title bar or border (Motif hints, honoured by practically every window manager).
+        w.change_property(atom("_MOTIF_WM_HINTS"), atom("_MOTIF_WM_HINTS"), 32, [2, 0, 0, 0, 0])
+        # Never take keyboard focus away from the user's windows.
+        self._no_focus(w)
+        self.dpy.flush()
+
+    def _no_focus(self, w):
+        """GTK asks for focus (input hint + WM_TAKE_FOCUS); a preview mustn't take it."""
+        from Xlib import Xatom, Xutil
+
+        atom = self.dpy.intern_atom
+        w.set_wm_hints(flags=Xutil.InputHint, input=0)
+        w.change_property(atom("_NET_WM_USER_TIME"), Xatom.CARDINAL, 32, [0])
+        protocols = [p for p in (w.get_wm_protocols() or []) if p != atom("WM_TAKE_FOCUS")]
+        w.set_wm_protocols(protocols)
+
+    def place(self, x: int, y: int, width: int, height: int):
+        self.pending = (int(x), int(y), int(width), int(height))
+        self.hidden = False
+        if self.window.get_mapped():
+            self._apply()
+
+    def hide(self):
+        """Make the (still mapped) pop-up invisible and click-through with an empty shape.
+        Moving it off-screen isn't enough: some window managers pull windows back into view."""
+        self.pending = None
+        self.hidden = True
+        self._set_shape(empty=True)
+
+    def _set_shape(self, empty: bool):
+        if self.dpy is None:
+            return
+        w = self._xwin()
+        if w is None:
+            return
+        try:
+            from Xlib import X
+            from Xlib.ext import shape
+            if empty:
+                w.shape_rectangles(shape.SO.Set, shape.SK.Bounding, X.Unsorted, 0, 0, [])
+            else:
+                w.shape_mask(shape.SO.Set, shape.SK.Bounding, 0, 0, X.NONE)
+            self.dpy.flush()
+        except Exception as exc:
+            print(f"linux-magnify: preview shape: {exc}")
+
+    def _apply(self):
+        if self.hidden:
+            self._set_shape(empty=True)
+            return False
+        if self.dpy is None or self.pending is None:
+            return False
+        w = self._xwin()
+        if w is None:
+            return False
+        x, y, width, height = self.pending
+        self._set_shape(empty=False)
+        self._no_focus(w)  # GTK may have re-applied its hints when mapping
+        w.configure(x=x, y=y, width=width, height=height)
+        X11Dock._tell_gdk(self, w, x, y, width, height)
+        self.dpy.flush()
+        return False

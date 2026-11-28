@@ -11,7 +11,10 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
+
+from .thumbs import Thumb, from_png, from_raw
 
 
 @dataclass
@@ -22,9 +25,10 @@ class Window:
     focused: bool = False
     geometry: tuple[int, int, int, int] | None = None  # x, y, w, h in global (logical) coordinates
     visible: bool = True  # on the current workspace and not minimised
+    minimized: bool = False
 
     def key(self):
-        return (self.wid, self.wm_class, self.focused, self.geometry, self.visible)
+        return (self.wid, self.wm_class, self.focused, self.geometry, self.visible, self.minimized, self.title)
 
 
 def overlaps(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
@@ -58,6 +62,32 @@ class Backend:
 
     def focus(self, win: Window) -> bool:
         return False
+
+    can_minimize = False
+
+    def minimize(self, win: Window) -> bool:
+        return False
+
+    def close_window(self, win: Window) -> bool:
+        return False
+
+    def thumbnail(self, win: Window, max_w: int, max_h: int) -> Thumb | None:
+        """A small picture of the window, or None (the preview then shows the app icon)."""
+        return None
+
+
+def grim_thumbnail(win: Window, max_w: int, max_h: int) -> Thumb | None:
+    """wlroots compositors: capture the window's area on screen (only works while it's visible)."""
+    if not (win.visible and win.geometry and shutil.which("grim")):
+        return None
+    x, y, w, h = win.geometry
+    if w <= 0 or h <= 0:
+        return None
+    scale = min(1.0, 2 * max_w / w, 2 * max_h / h)
+    with tempfile.NamedTemporaryFile(suffix=".png") as f:
+        if _run(["grim", "-g", f"{x},{y} {w}x{h}", "-s", f"{scale:.3f}", "-t", "png", f.name], timeout=3) is None:
+            return None
+        return from_png(f.name, max_w, max_h)
 
 
 class HyprlandBackend(Backend):
@@ -93,6 +123,12 @@ class HyprlandBackend(Backend):
     def focus(self, win: Window) -> bool:
         return _run(["hyprctl", "dispatch", "focuswindow", f"address:{win.wid}"]) is not None
 
+    def close_window(self, win: Window) -> bool:
+        return _run(["hyprctl", "dispatch", "closewindow", f"address:{win.wid}"]) is not None
+
+    def thumbnail(self, win: Window, max_w: int, max_h: int) -> Thumb | None:
+        return grim_thumbnail(win, max_w, max_h)
+
 
 class SwayBackend(Backend):
     """Sway and other i3-IPC compositors that ship swaymsg."""
@@ -126,6 +162,12 @@ class SwayBackend(Backend):
     def focus(self, win: Window) -> bool:
         return _run(["swaymsg", f"[con_id={win.wid}]", "focus"]) is not None
 
+    def close_window(self, win: Window) -> bool:
+        return _run(["swaymsg", f"[con_id={win.wid}]", "kill"]) is not None
+
+    def thumbnail(self, win: Window, max_w: int, max_h: int) -> Thumb | None:
+        return grim_thumbnail(win, max_w, max_h)
+
 
 class NiriBackend(Backend):
     name = "niri"
@@ -143,6 +185,11 @@ class NiriBackend(Backend):
 
     def focus(self, win: Window) -> bool:
         return _run(["niri", "msg", "action", "focus-window", "--id", win.wid]) is not None
+
+    def close_window(self, win: Window) -> bool:
+        if not self.focus(win):
+            return False
+        return _run(["niri", "msg", "action", "close-window"]) is not None
 
 
 class KdotoolBackend(Backend):
@@ -174,11 +221,31 @@ class X11Backend(Backend):
         from Xlib import X, display  # noqa: F401  (import check)
         from Xlib.protocol import event  # noqa: F401
 
+        import threading
+
         self._display = display.Display()
         self._root = self._display.screen().root
         self._atom = self._display.intern_atom
+        self._lock = threading.Lock()  # python-xlib connections aren't thread-safe
+
+    can_minimize = True
 
     def list_windows(self) -> list[Window]:
+        with self._lock:
+            return self._list_windows()
+
+    def _title(self, w) -> str:
+        try:
+            p = w.get_full_property(self._atom("_NET_WM_NAME"), self._atom("UTF8_STRING"))
+            if p and p.value:
+                v = p.value
+                return v.decode("utf-8", "replace") if isinstance(v, bytes) else str(v)
+        except Exception:
+            pass
+        name = w.get_wm_name() or ""
+        return name.decode("latin-1") if isinstance(name, bytes) else str(name)
+
+    def _list_windows(self) -> list[Window]:
         from Xlib import X
 
         d = self._display
@@ -212,32 +279,63 @@ class X11Backend(Backend):
                 if pid and len(pid.value) and pid.value[0] == me:
                     continue  # the dock itself
                 cls = w.get_wm_class() or ("", "")
-                name = w.get_wm_name() or ""
+                name = self._title(w)
                 g = w.get_geometry()
                 pos = w.translate_coords(self._root, 0, 0)
                 geom = (-pos.x, -pos.y, g.width, g.height)
                 desk = w.get_full_property(self._atom("_NET_WM_DESKTOP"), X.AnyPropertyType)
                 desk = desk.value[0] if desk and len(desk.value) else current_desktop
-                visible = (desk in (current_desktop, 0xFFFFFFFF)
-                           and not (state and hidden_atom in state.value))
+                minimized = bool(state and hidden_atom in state.value)
+                visible = desk in (current_desktop, 0xFFFFFFFF) and not minimized
             except Exception:
                 continue
-            wins.append(Window(str(xid), cls[1] or cls[0], str(name), xid == active_id, geom, visible))
+            wins.append(Window(str(xid), cls[1] or cls[0], name, xid == active_id, geom, visible, minimized))
         return wins
 
-    def focus(self, win: Window) -> bool:
+    def _client_message(self, win: Window, atom: str, data: list[int]) -> bool:
         from Xlib import X
         from Xlib.protocol import event
 
+        with self._lock:
+            try:
+                w = self._display.create_resource_object("window", int(win.wid))
+                ev = event.ClientMessage(window=w, client_type=self._atom(atom), data=(32, data + [0] * (5 - len(data))))
+                self._root.send_event(ev, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+                self._display.flush()
+                return True
+            except Exception:
+                return False
+
+    def focus(self, win: Window) -> bool:
+        from Xlib import X
+        return self._client_message(win, "_NET_ACTIVE_WINDOW", [2, X.CurrentTime])
+
+    def minimize(self, win: Window) -> bool:
+        return self._client_message(win, "WM_CHANGE_STATE", [3])  # IconicState
+
+    def close_window(self, win: Window) -> bool:
+        from Xlib import X
+        return self._client_message(win, "_NET_CLOSE_WINDOW", [X.CurrentTime, 2])
+
+    def thumbnail(self, win: Window, max_w: int, max_h: int) -> Thumb | None:
+        """Read the window's pixels (needs it to be on screen; a compositor keeps them current)."""
+        if not win.visible:
+            return None
+        from Xlib import X, display
+
         try:
-            w = self._display.create_resource_object("window", int(win.wid))
-            ev = event.ClientMessage(window=w, client_type=self._atom("_NET_ACTIVE_WINDOW"),
-                                     data=(32, [2, X.CurrentTime, 0, 0, 0]))
-            self._root.send_event(ev, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
-            self._display.flush()
-            return True
+            d = display.Display()  # own connection: this runs in a worker thread
+            try:
+                w = d.create_resource_object("window", int(win.wid))
+                g = w.get_geometry()
+                img = w.get_image(0, 0, g.width, g.height, X.ZPixmap, 0xFFFFFFFF)
+                if g.depth not in (24, 32):
+                    return None
+                return from_raw(img.data, g.width, g.height, g.width * 4, False, max_w, max_h)
+            finally:
+                d.close()
         except Exception:
-            return False
+            return None
 
 
 KWIN_REPORT_SCRIPT = r"""
@@ -257,7 +355,7 @@ function report() {
         var g = w.frameGeometry;
         out.push({id: String(w.internalId), cls: String(w.resourceClass || ""), title: String(w.caption || ""),
                   x: g.x, y: g.y, w: g.width, h: g.height,
-                  visible: onDesk(w) && !w.minimized, active: !!w.active});
+                  visible: onDesk(w) && !w.minimized, active: !!w.active, minimized: !!w.minimized});
     }
     callDBus(SVC, "/Dock", SVC, "Windows", JSON.stringify(out));
 }
@@ -275,16 +373,19 @@ workspace.currentDesktopChanged.connect(report);
 report();
 """
 
-KWIN_FOCUS_SCRIPT = r"""
+KWIN_WINDOW_SCRIPT = r"""
 var list = workspace.windowList ? workspace.windowList() : workspace.clientList();
 for (var i = 0; i < list.length; i++) {
-    if (String(list[i].internalId) == "%s") {
-        if (list[i].minimized) list[i].minimized = false;
-        if (workspace.activeWindow !== undefined) workspace.activeWindow = list[i];
-        else workspace.activeClient = list[i];
-    }
+    var w = list[i];
+    if (String(w.internalId) == "%s") { %s }
 }
 """
+KWIN_ACTIONS = {
+    "focus": "if (w.minimized) w.minimized = false;"
+             " if (workspace.activeWindow !== undefined) workspace.activeWindow = w; else workspace.activeClient = w;",
+    "minimize": "w.minimized = true;",
+    "close": "w.closeWindow();",
+}
 
 class KWinBackend(Backend):
     """KDE Plasma (Wayland or X11): a KWin script pushes the window list to us over D-Bus."""
@@ -345,7 +446,8 @@ class KWinBackend(Backend):
         except (ValueError, TypeError):
             data = []
         self._wins = [Window(d["id"], d.get("cls", ""), d.get("title", ""), bool(d.get("active")),
-                             (int(d["x"]), int(d["y"]), int(d["w"]), int(d["h"])), bool(d.get("visible", True)))
+                             (int(d["x"]), int(d["y"]), int(d["w"]), int(d["h"])), bool(d.get("visible", True)),
+                             bool(d.get("minimized", False)))
                       for d in data]
         if self.on_change:
             self.on_change(list(self._wins))
@@ -353,12 +455,40 @@ class KWinBackend(Backend):
     def list_windows(self) -> list[Window]:
         return list(self._wins)
 
-    def focus(self, win: Window) -> bool:
-        path = self._dir / "kwin-focus.js"
-        path.write_text(KWIN_FOCUS_SCRIPT % win.wid.replace('"', ""))
-        ok = self._run_script(str(path), "linux-magnify-focus")
-        self._GLib.timeout_add(1500, self._unload, "linux-magnify-focus")
+    can_minimize = True
+
+    def _window_action(self, win: Window, action: str) -> bool:
+        name = f"linux-magnify-{action}"
+        path = self._dir / f"kwin-{action}.js"
+        path.write_text(KWIN_WINDOW_SCRIPT % (win.wid.replace('"', ""), KWIN_ACTIONS[action]))
+        ok = self._run_script(str(path), name)
+        self._GLib.timeout_add(1500, self._unload, name)
         return ok
+
+    def focus(self, win: Window) -> bool:
+        return self._window_action(win, "focus")
+
+    def minimize(self, win: Window) -> bool:
+        return self._window_action(win, "minimize")
+
+    def close_window(self, win: Window) -> bool:
+        return self._window_action(win, "close")
+
+    def thumbnail(self, win: Window, max_w: int, max_h: int) -> Thumb | None:
+        """KWin only gives window screenshots to programs it trusts (listed with
+        X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2): the small
+        linux-magnify-shot helper the installer builds and registers."""
+        helper = shutil.which("linux-magnify-shot") or os.path.expanduser("~/.local/bin/linux-magnify-shot")
+        if not os.access(helper, os.X_OK):
+            return None
+        with tempfile.NamedTemporaryFile() as f:
+            out = _run([helper, win.wid, f.name], timeout=4)
+            try:
+                w, h, stride, fmt = (int(v) for v in (out or "").split()[:4])
+            except ValueError:
+                return None
+            # QImage formats: 4 = RGB32 (no alpha), 5 = ARGB32, 6 = ARGB32 premultiplied
+            return from_raw(open(f.name, "rb").read(), w, h, stride, fmt in (5, 6), max_w, max_h)
 
     def _unload(self, name: str):
         try:

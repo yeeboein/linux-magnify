@@ -84,6 +84,14 @@ class DockApp(Gtk.Application):
         self._icon_timer = 0
         mode = _display_mode()
         self.window = DockWindow(self, self.cfg, mode, self._activate_item)
+        self.preview = None
+        if mode in ("layer", "x11"):  # a plain window can't be placed above an icon
+            from .preview import PreviewWindow
+            self.preview = PreviewWindow(self, mode, self._preview_focus, self._preview_close, self._preview_hover)
+        self._preview_show_timer = 0
+        self._preview_hide_timer = 0
+        self.window.view.on_hover = self._on_dock_hover
+        self.window.view.on_scroll = self._on_dock_scroll
         self._build_pinned()
         self._refresh_items()
         self.window.present()
@@ -265,6 +273,11 @@ class DockApp(Gtk.Application):
         self.transient = transient
         if self.window:
             self.window.view.set_items(self.pinned + list(transient.values()))
+            if getattr(self, "preview", None) is not None and self.preview.shown:
+                if self.preview.item in self.window.view.items:
+                    self.preview.refresh(self.backend)  # a window opened, closed or was renamed
+                else:
+                    self._hide_preview()
 
     def _poll_loop(self):
         while not self._stop.is_set():
@@ -281,7 +294,8 @@ class DockApp(Gtk.Application):
         old = [w.key() for w in self._windows]
         new = [w.key() for w in wins]
         if new != old:
-            classes_changed = [k[:3] for k in new] != [k[:3] for k in old]
+            # (wid, class, focused, minimized, title): not geometry, which changes while dragging
+            classes_changed = [k[:3] + k[5:] for k in new] != [k[:3] + k[5:] for k in old]
             self._windows = wins
             if classes_changed:
                 self._refresh_items()
@@ -297,14 +311,119 @@ class DockApp(Gtk.Application):
             item.launch(display)
             return
         if button == Gdk.BUTTON_MIDDLE or not item.windows:
+            self._hide_preview()
             if item.launch(display):
                 self.window.view.bounce(item)
             return
-        # Cycle through the app's windows, starting after the focused one.
         wins = item.windows
-        idx = next((i for i, w in enumerate(wins) if w.focused), -1)
-        target = wins[(idx + 1) % len(wins)]
-        threading.Thread(target=self.backend.focus, args=(target,), daemon=True).start()
+        if len(wins) > 1 and self._previews_on():
+            # Several windows: show them all and let the user pick (click again to close).
+            if self.preview.shown and self.preview.item is item:
+                self._hide_preview()
+            else:
+                self._show_preview(item)
+            return
+        self._hide_preview()
+        if len(wins) == 1:
+            win = wins[0]
+            if (win.focused and not win.minimized and self.cfg.click_minimize and self.backend.can_minimize):
+                self._run_backend(self.backend.minimize, win)
+            else:
+                self._run_backend(self.backend.focus, win)
+            return
+        # Several windows without previews: cycle through them.
+        self._cycle(item, 1)
+
+    def _run_backend(self, fn, *args):
+        threading.Thread(target=fn, args=args, daemon=True).start()
+
+    def _cycle(self, item: apps.DockItem, step: int):
+        wins = item.windows
+        if not wins:
+            return
+        idx = next((i for i, w in enumerate(wins) if w.focused), -1 if step > 0 else 0)
+        self._run_backend(self.backend.focus, wins[(idx + step) % len(wins)])
+
+    # --------------------------------------------------------------- previews
+    def _previews_on(self) -> bool:
+        return self.preview is not None and self.cfg.show_previews
+
+    def _cancel(self, attr: str):
+        tid = getattr(self, attr)
+        if tid:
+            GLib.source_remove(tid)
+            setattr(self, attr, 0)
+
+    def _on_dock_scroll(self, item: apps.DockItem, step: int):
+        self._cycle(item, step)
+
+    def _on_dock_hover(self, idx):
+        if not self._previews_on():
+            return
+        self._cancel("_preview_show_timer")
+        items = self.window.view.items
+        item = items[idx] if idx is not None and idx < len(items) else None
+        if item is None:
+            self._schedule_preview_hide()
+            return
+        self._cancel("_preview_hide_timer")
+        if item.kind != "app" or not item.windows:
+            if self.preview.shown:
+                self._hide_preview()
+            return
+        if self.preview.shown:
+            if self.preview.item is not item:
+                self._show_preview(item)  # already showing previews: follow the pointer at once
+            return
+        self._preview_show_timer = GLib.timeout_add(450, self._preview_show_fire, item)
+
+    def _preview_show_fire(self, item):
+        self._preview_show_timer = 0
+        view = self.window.view
+        if view.hovered is not None and view.hovered < len(view.items) and view.items[view.hovered] is item:
+            self._show_preview(item)
+        return GLib.SOURCE_REMOVE
+
+    def _preview_hover(self, inside: bool):
+        if inside:
+            self._cancel("_preview_hide_timer")
+        else:
+            self._schedule_preview_hide()
+
+    def _schedule_preview_hide(self):
+        self._cancel("_preview_hide_timer")
+        self._preview_hide_timer = GLib.timeout_add(350, self._preview_hide_fire)
+
+    def _preview_hide_fire(self):
+        self._preview_hide_timer = 0
+        if self.preview is not None and not self.preview.pointer_inside and self.window.view.hovered is None:
+            self._hide_preview()
+        return GLib.SOURCE_REMOVE
+
+    def _show_preview(self, item: apps.DockItem):
+        view = self.window.view
+        if item not in view.items:
+            return
+        anchor = view.icon_anchor(view.items.index(item))
+        monitor = self.window._monitor()
+        if monitor is None:
+            return
+        self.preview.show_for(item, self.backend, self.cfg, anchor, monitor)
+        view.suppress_label = True
+        view.queue_draw()
+
+    def _hide_preview(self):
+        if self.preview is not None and self.preview.shown:
+            self.preview.hide_preview()
+        self.window.view.suppress_label = False
+        self.window.view.queue_draw()
+
+    def _preview_focus(self, win):
+        self._hide_preview()
+        self._run_backend(self.backend.focus, win)
+
+    def _preview_close(self, win):
+        self._run_backend(self.backend.close_window, win)
 
     # --------------------------------------------------------------- menu
     def _show_menu(self, item: apps.DockItem, idx: int):

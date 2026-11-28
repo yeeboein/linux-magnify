@@ -72,6 +72,14 @@ class DockView(Gtk.Widget):
         click = Gtk.GestureClick()
         click.set_button(0)
         click.connect("released", self._on_click)
+
+        self.on_hover = None    # callback(index or None) when the hovered icon changes
+        self.on_scroll = None   # callback(item, +1/-1) for scrolling over an icon
+        self.suppress_label = False  # True while the window previews are open
+        scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL
+                                               | Gtk.EventControllerScrollFlags.DISCRETE)
+        scroll.connect("scroll", self._on_scroll)
+        self.add_controller(scroll)
         self.add_controller(click)
 
         self.connect("notify::scale-factor", lambda *_: self._icon_cache.clear())
@@ -199,12 +207,31 @@ class DockView(Gtk.Widget):
         if hovered != self.hovered:
             self.hovered = hovered
             self.queue_draw()
+            if self.on_hover:
+                self.on_hover(hovered)
         self._ensure_ticking()
+
+    def _on_scroll(self, _ctl, _dx, dy):
+        if self.on_scroll and self.hovered is not None and self.hovered < len(self.items) and dy:
+            self.on_scroll(self.items[self.hovered], 1 if dy > 0 else -1)
+            return True
+        return False
+
+    def icon_anchor(self, idx: int) -> tuple[int, int]:
+        """Where icon ``idx`` is on its monitor (along the dock), and how far from the screen
+        edge a pop-up must stay to clear the magnified icons."""
+        start, size = self._layout()[idx]
+        monitor_len = self._monitor_length() or self._main_len()
+        offset = (monitor_len - self._main_len()) / 2  # the dock window is centred on the monitor
+        c = self.cfg
+        return int(offset + start + size / 2), int(c.margin + c.padding + c.icon_size * c.magnification + 12)
 
     def _on_leave(self, _ctl):
         self.hovering = False
         self.cursor = None
         self.hovered = None
+        if self.on_hover:
+            self.on_hover(None)
         if self.cfg.autohide:
             if self._hide_timer:
                 GLib.source_remove(self._hide_timer)
@@ -410,15 +437,20 @@ class DockView(Gtk.Widget):
             snap.restore()
 
             if item.running:
-                dot = 5.0
-                dx, dy, _, _ = self._rect(start + size / 2 - dot / 2,
-                                          c.margin + c.padding / 2 - dot / 2 - off + 1, dot, dot)
-                dr = _rounded(dx, dy, dot, dot, dot / 2)
-                snap.push_rounded_clip(dr)
-                snap.append_color(indicator, _grect(dx, dy, dot, dot))
-                snap.pop()
+                # One dot per window, up to three, like most docks.
+                dot, gap = 5.0, 4.0
+                count = min(len(item.windows), 3)
+                first = start + size / 2 - (count * dot + (count - 1) * gap) / 2
+                for i in range(count):
+                    dx, dy, _, _ = self._rect(first + i * (dot + gap),
+                                              c.margin + c.padding / 2 - dot / 2 - off + 1, dot, dot)
+                    dr = _rounded(dx, dy, dot, dot, dot / 2)
+                    snap.push_rounded_clip(dr)
+                    snap.append_color(indicator, _grect(dx, dy, dot, dot))
+                    snap.pop()
 
-        if c.show_labels and self.hovered is not None and self.hovered < len(self.items) and self.hide < 0.5:
+        if (c.show_labels and not self.suppress_label and self.hovered is not None
+                and self.hovered < len(self.items) and self.hide < 0.5):
             self._draw_label(snap, self.items[self.hovered], *rects[self.hovered], off)
 
     def _draw_label(self, snap, item: DockItem, start: float, size: float, off: float):
